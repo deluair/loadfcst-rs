@@ -261,9 +261,9 @@ Stata's built-in commands (`regress`, `newey`, `qreg`) recorded in `stata_mm4.st
 - `scale.csv` ($n = 43{,}800$): 138/138 PASS — `max_rel_diff = 1.78e-10` (`tao_hong_vanilla.std_errors_hac_bartlett_l24`), raw `max_abs_diff = 3.05e-05` (`penalized_spline_fixed.rss`).
 - Real EIA panel ($n = 250$): 26/26 PASS — `max_rel_diff = 9.54e-12` (`qr.0.90.beta`), raw `max_abs_diff = 4.99e-11` (`qr.0.90.beta`).
 
-### Empirical Data Provenance
+### Empirical Data Provenance & Results
 
-Documented in [`docs/DATA_PROVENANCE.md`](docs/DATA_PROVENANCE.md):
+Documented in [`docs/DATA_PROVENANCE.md`](docs/DATA_PROVENANCE.md) and [`docs/EMPIRICAL_RESULTS.md`](docs/EMPIRICAL_RESULTS.md) (reproducible via [`examples/real_data_analysis.py`](examples/real_data_analysis.py)):
 - **Real U.S. EIA Form 923 + Form 860 State-Month Panel** ([`benchmarks/data/eia_state_monthly_panel_real.csv`](benchmarks/data/eia_state_monthly_panel_real.csv), 17,417 bytes, $N = 50$ states $\times$ $T = 5$ months of 2026 $= 250$ rows): monthly net generation (`netgen_mwh`), electric fuel input (`elec_mmbtu`), operable summer/winter capacity, summer ambient thermal derate, and generator counts.
 - **Real U.S. EIA Form 860 Thermal Generator Microdata** ([`crates/loadfcst-core/tests/fixtures/eia_form860_thermal_units_real.csv`](crates/loadfcst-core/tests/fixtures/eia_form860_thermal_units_real.csv), 24,153 bytes, 500 operable generators across 24 states).
 - **Hourly Parity & Scale Benchmarks:** Because `noaa_eia_load_temp.csv` was not present in `$REAL_DATA_DIR` on this host, `parity.csv` ($n = 8{,}760$) and `scale.csv` ($n = 43{,}800$) are generated deterministically by [`benchmarks/generate_data.py`](benchmarks/generate_data.py) (`seed = 42`).

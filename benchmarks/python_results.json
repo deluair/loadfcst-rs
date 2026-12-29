@@ -12,7 +12,7 @@
       "dataset_kind": "hourly_load_temp",
       "source": "/tmp/rust-econ-fleet/repos/loadfcst-rs/benchmarks/data/parity.csv",
       "n_obs": 8760,
-      "elapsed_ms": 12311.370098002953,
+      "elapsed_ms": 6074.53024800634,
       "tao_hong_vanilla": {
         "n_features": 285,
         "rank": 285,
@@ -1508,7 +1508,7 @@
       "dataset_kind": "hourly_load_temp",
       "source": "/tmp/rust-econ-fleet/repos/loadfcst-rs/benchmarks/data/scale.csv",
       "n_obs": 43800,
-      "elapsed_ms": 40173.320646979846,
+      "elapsed_ms": 24769.859236985212,
       "tao_hong_vanilla": {
         "n_features": 285,
         "rank": 285,
@@ -3004,7 +3004,7 @@
       "dataset_kind": "eia_state_panel",
       "source": "/tmp/rust-econ-fleet/repos/loadfcst-rs/benchmarks/data/eia_state_monthly_panel_real.csv",
       "n_obs": 250,
-      "elapsed_ms": 20.267401996534318,
+      "elapsed_ms": 18.42080897768028,
       "rss": 8.341165735150796,
       "r_squared": 0.970571796660704,
       "beta_ols": [
@@ -3134,23 +3134,23 @@
       "source": "/tmp/rust-econ-fleet/repos/loadfcst-rs/benchmarks/data/parity.csv",
       "n_obs": 8760,
       "runs": 3,
-      "load_ms": 2.8072810091543943,
-      "cold_ms": 14459.531569998944,
+      "load_ms": 2.851961995474994,
+      "cold_ms": 5783.598203997826,
       "warm_runs_ms": [
-        11725.540114013711,
-        12165.126081003109,
-        12928.649566980312
+        5567.0781540102325,
+        2022.036999987904,
+        2345.665166998515
       ],
-      "median_ms": 12165.126081003109,
-      "min_ms": 11725.540114013711,
-      "max_ms": 12928.649566980312,
-      "mean_ms": 12273.105253999043,
+      "median_ms": 2345.665166998515,
+      "min_ms": 2022.036999987904,
+      "max_ms": 5567.0781540102325,
+      "mean_ms": 3311.593440332217,
       "component_median_ms": {
-        "tao_hong_285_hac": 9661.782117007533,
-        "penalized_spline_reml": 68.26177198672667,
-        "multi_quantile_19": 1490.0411889830139,
-        "cmip6_20_scenarios_kr200": 1030.0339680106845,
-        "dshw_filter": 6.702046986902133
+        "tao_hong_285_hac": 589.0600600105245,
+        "penalized_spline_reml": 36.469972983468324,
+        "multi_quantile_19": 1292.6331750059035,
+        "cmip6_20_scenarios_kr200": 415.7297849887982,
+        "dshw_filter": 3.455650992691517
       },
       "estimates": {
         "tao_hong_r_squared": 0.9911149087002815,
@@ -3168,23 +3168,23 @@
       "source": "/tmp/rust-econ-fleet/repos/loadfcst-rs/benchmarks/data/scale.csv",
       "n_obs": 43800,
       "runs": 3,
-      "load_ms": 32.68588602077216,
-      "cold_ms": 55331.68996599852,
+      "load_ms": 11.420080001698807,
+      "cold_ms": 29957.91605699924,
       "warm_runs_ms": [
-        61769.46719700936,
-        75076.51684101438,
-        64104.18641899014
+        67176.06938799145,
+        75829.03516798979,
+        79858.74947500997
       ],
-      "median_ms": 64104.18641899014,
-      "min_ms": 61769.46719700936,
-      "max_ms": 75076.51684101438,
-      "mean_ms": 66983.39015233796,
+      "median_ms": 75829.03516798979,
+      "min_ms": 67176.06938799145,
+      "max_ms": 79858.74947500997,
+      "mean_ms": 74287.95134366374,
       "component_median_ms": {
-        "tao_hong_285_hac": 33030.21523900679,
-        "penalized_spline_reml": 301.5477760054637,
-        "multi_quantile_19": 24997.054303006735,
-        "cmip6_20_scenarios_kr200": 3507.8483470133506,
-        "dshw_filter": 16.759421007009223
+        "tao_hong_285_hac": 34039.83735002112,
+        "penalized_spline_reml": 330.93167599872686,
+        "multi_quantile_19": 30413.681386999087,
+        "cmip6_20_scenarios_kr200": 3839.225642004749,
+        "dshw_filter": 16.816033981740475
       },
       "estimates": {
         "tao_hong_r_squared": 0.9910084152744789,
@@ -3198,6 +3198,6 @@
       }
     }
   },
-  "scale_ms_median": 64104.18641899014,
-  "peak_rss_mb": 800.04296875
+  "scale_ms_median": 75829.03516798979,
+  "peak_rss_mb": 799.890625
 }
