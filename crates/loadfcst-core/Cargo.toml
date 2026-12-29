@@ -7,3 +7,7 @@ authors.workspace = true
 description = "Core pure-Rust library for electricity load forecasting and climate-damage temperature-response econometrics"
 
 [dependencies]
+
+[[example]]
+name = "phd_replication"
+path = "../../examples/phd_replication.rs"
