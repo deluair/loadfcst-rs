@@ -219,6 +219,41 @@ fn main() -> Result<()> {
 }
 ```
 
+### Foreign-Language Wrappers (Python, R, Stata)
+
+Zero-extra-crate wrappers under `wrappers/` call the compiled `loadfcst` binary (`crates/loadfcst-cli`) directly with automatic temporary CSV/JSON marshaling. Each wrapper locates `loadfcst` via an explicit path argument, `LOADFCST_BIN`, `CARGO_TARGET_DIR`, repository `target/{release,debug}/loadfcst`, or `PATH` (build once with `cargo build --release --workspace`).
+
+- **Python ([`wrappers/python/loadfcst_py.py`](wrappers/python/loadfcst_py.py))** — stdlib + `numpy` only (duck-types pandas/polars DataFrames, column dicts, structured NumPy arrays, or CSV paths); returns `numpy.ndarray` (`float64`) for numeric vectors and includes runnable doctests.
+  ```python
+  import sys
+  sys.path.insert(0, "wrappers/python")
+  import loadfcst_py as lf
+
+  res = lf.estimate("benchmarks/data/parity.csv", threads=4)
+  beta_th = res["tao_hong"]["coefficients"]          # np.ndarray, shape (285,)
+  se_hac = res["tao_hong"]["std_errors_hac"]         # np.ndarray, shape (285,)
+  curve = lf.table_to_arrays(res["penalized_spline"]["response_curve"])
+  ```
+  Run doctests and example: `python3 -m doctest -v wrappers/python/loadfcst_py.py && python3 wrappers/python/loadfcst_py.py`.
+
+- **R ([`wrappers/r/loadfcst.R`](wrappers/r/loadfcst.R))** — marshals `data.frame` / `data.table` inputs via `data.table::fwrite()`, parses JSON in pure base R (no `jsonlite`), and returns a tidy `loadfcst_result` list with `data.frame` tables (`coef_table`, `response_curve`, `bins`, `impacts`, `summary`).
+  ```r
+  source("wrappers/r/loadfcst.R")
+  fit <- loadfcst(df, command = "estimate", threads = 4L)
+  fit$tao_hong$coef_table
+  fit$penalized_spline$response_curve
+  fit$cmip6_stress$impacts
+  ```
+
+- **Stata ([`wrappers/stata/loadfcst.ado`](wrappers/stata/loadfcst.ado))** — zero SSC packages; exports active observations via `export delimited`, invokes `loadfcst` through `shell`, parses JSON in built-in Mata, and populates both `e()` and `r()` scalars, macros, and matrices (`e(b)`, `e(se_hac_tao_hong)`, `e(se_dk_l2)`, `e(response_curve)`, `e(impacts)`).
+  ```stata
+  adopath + "wrappers/stata"
+  import delimited "benchmarks/data/parity.csv", clear varnames(1) asdouble
+  loadfcst, model(estimate) threads(4)
+  display e(tao_hong_r2) "  " r(tao_hong_r2)
+  matrix list e(impacts)
+  ```
+
 ---
 
 ## Numerical Parity & Verification
