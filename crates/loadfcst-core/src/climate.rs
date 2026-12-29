@@ -423,10 +423,125 @@ pub fn apply_warming_transform(
     Ok(out)
 }
 
-/// Baseline design, fitted predictions, and covariance shared across all CMIP6 scenarios
-/// (computed once rather than rebuilt per scenario).
+/// Validates a [`WarmingTransform`] and evaluates transformed temperatures in a single pass
+/// (zero `HourlyLoadRecord` clones and zero duplicate scan over `baseline`).
+fn validate_and_apply_warming_temps(
+    baseline: &[HourlyLoadRecord],
+    transform: &WarmingTransform,
+) -> Result<Vec<f64>> {
+    validate_warming_transform_params(baseline, transform)?;
+    let mut out = Vec::with_capacity(baseline.len());
+    for rec in baseline {
+        if !rec.temp_c.is_finite() {
+            return Err(LoadfcstError::NonFiniteValue {
+                context: "apply_warming_transform(temp_c)".to_string(),
+            });
+        }
+        let t = match transform {
+            WarmingTransform::UniformShift { delta_c } => rec.temp_c + *delta_c,
+            WarmingTransform::SeasonalDiurnalShift {
+                winter_c,
+                spring_c,
+                summer_c,
+                autumn_c,
+                peak_hour_amp_c,
+                peak_hour,
+            } => {
+                let season_shift = match Season::from_month(rec.month)? {
+                    Season::Winter => *winter_c,
+                    Season::Spring => *spring_c,
+                    Season::Summer => *summer_c,
+                    Season::Autumn => *autumn_c,
+                };
+                let angle =
+                    2.0 * std::f64::consts::PI * ((rec.hour as f64) - (*peak_hour as f64)) / 24.0;
+                rec.temp_c + season_shift + peak_hour_amp_c * angle.cos()
+            }
+            WarmingTransform::LocationScaleExtreme {
+                mean_shift_c,
+                upper_tail_scale,
+                hot_threshold_c,
+            } => {
+                let tail = (rec.temp_c - *hot_threshold_c).max(0.0);
+                rec.temp_c + *mean_shift_c + (*upper_tail_scale - 1.0) * tail
+            }
+        };
+        out.push(t);
+    }
+    Ok(out)
+}
+
+/// Validates [`WarmingTransform`] parameters without scanning all records.
+fn validate_warming_transform_params(
+    baseline: &[HourlyLoadRecord],
+    transform: &WarmingTransform,
+) -> Result<()> {
+    if baseline.is_empty() {
+        return Err(LoadfcstError::InsufficientObservations {
+            required: 1,
+            actual: 0,
+        });
+    }
+    match transform {
+        WarmingTransform::UniformShift { delta_c } => {
+            if !delta_c.is_finite() {
+                return Err(LoadfcstError::NonFiniteValue {
+                    context: "apply_warming_transform(delta_c)".to_string(),
+                });
+            }
+        }
+        WarmingTransform::SeasonalDiurnalShift {
+            winter_c,
+            spring_c,
+            summer_c,
+            autumn_c,
+            peak_hour_amp_c,
+            peak_hour,
+        } => {
+            if ![*winter_c, *spring_c, *summer_c, *autumn_c, *peak_hour_amp_c]
+                .iter()
+                .all(|v| v.is_finite())
+            {
+                return Err(LoadfcstError::NonFiniteValue {
+                    context: "apply_warming_transform(SeasonalDiurnalShift)".to_string(),
+                });
+            }
+            if *peak_hour > 23 {
+                return Err(LoadfcstError::InvalidParameter {
+                    name: "peak_hour".to_string(),
+                    reason: format!("peak_hour must be in 0..=23, got {peak_hour}"),
+                });
+            }
+        }
+        WarmingTransform::LocationScaleExtreme {
+            mean_shift_c,
+            upper_tail_scale,
+            hot_threshold_c,
+        } => {
+            if !mean_shift_c.is_finite()
+                || !upper_tail_scale.is_finite()
+                || !hot_threshold_c.is_finite()
+            {
+                return Err(LoadfcstError::NonFiniteValue {
+                    context: "apply_warming_transform(LocationScaleExtreme)".to_string(),
+                });
+            }
+            if *upper_tail_scale < 1.0 {
+                return Err(LoadfcstError::InvalidParameter {
+                    name: "upper_tail_scale".to_string(),
+                    reason: format!("upper_tail_scale must be >= 1.0, got {upper_tail_scale}"),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Baseline design, fitted predictions, cached baseline additive response `b_eff`, and covariance
+/// shared across all CMIP6 scenarios (computed once rather than rebuilt per scenario).
 struct BaselineStressContext {
     base_pred: Vec<f64>,
+    b_eff: Vec<f64>,
     x_base: Matrix,
     vcov: Option<Matrix>,
 }
@@ -447,6 +562,7 @@ fn prepare_baseline_context(
             };
             Ok(BaselineStressContext {
                 base_pred,
+                b_eff: Vec::new(),
                 x_base,
                 vcov,
             })
@@ -473,6 +589,7 @@ fn prepare_baseline_context(
             let vcov = Some(submatrix(full_vcov, q, k)?);
             Ok(BaselineStressContext {
                 base_pred,
+                b_eff,
                 x_base,
                 vcov,
             })
@@ -509,6 +626,7 @@ fn prepare_baseline_context(
             let vcov = Some(submatrix(&full_vcov, offset, k)?);
             Ok(BaselineStressContext {
                 base_pred,
+                b_eff,
                 x_base,
                 vcov,
             })
@@ -533,6 +651,7 @@ fn prepare_baseline_context(
             let vcov = Some(submatrix(&full_vcov, 1, k)?);
             Ok(BaselineStressContext {
                 base_pred,
+                b_eff,
                 x_base,
                 vcov,
             })
@@ -559,10 +678,314 @@ fn prepare_baseline_context(
             x_base.matvec_fast_into(&fit.fits[med_idx].coefficients, &mut base_pred)?;
             Ok(BaselineStressContext {
                 base_pred,
+                b_eff: Vec::new(),
                 x_base,
                 vcov: None,
             })
         }
+    }
+}
+
+/// Evaluates only the stressed design matrix and counterfactual predictions for one scenario,
+/// reusing the precomputed baseline design, predictions, and cached `b_eff`.
+fn evaluate_stressed_temps(
+    base_ctx: &BaselineStressContext,
+    t_stress: &[f64],
+    model: StressResponseModel<'_>,
+) -> Result<(Matrix, Vec<f64>)> {
+    match model {
+        StressResponseModel::PenalizedSpline(fit) => {
+            let x_stress = eval_constrained_spline_basis(fit, t_stress)?;
+            let q = fit.n_controls;
+            let k = x_stress.cols();
+            let alpha = &fit.coefficients[q..q + k];
+            let mut s_eff = vec![0.0_f64; x_stress.rows()];
+            x_stress.matvec_fast_into(alpha, &mut s_eff)?;
+            let stress_pred: Vec<f64> = base_ctx
+                .base_pred
+                .iter()
+                .zip(s_eff.iter().zip(base_ctx.b_eff.iter()))
+                .map(|(&bp, (&se, &be))| bp + (se - be))
+                .collect();
+            Ok((x_stress, stress_pred))
+        }
+        StressResponseModel::TemperatureBins(fit) => {
+            let x_stress = build_temp_bin_matrix(t_stress, fit)?;
+            let k = x_stress.cols();
+            let offset =
+                usize::from(fit.config.fixed_effects == crate::spline::FixedEffectsSpec::None);
+            let theta = &fit.ols.coefficients[offset..offset + k];
+            let mut s_eff = vec![0.0_f64; x_stress.rows()];
+            x_stress.matvec_fast_into(theta, &mut s_eff)?;
+            let stress_pred: Vec<f64> = base_ctx
+                .base_pred
+                .iter()
+                .zip(s_eff.iter().zip(base_ctx.b_eff.iter()))
+                .map(|(&bp, (&se, &be))| bp + (se - be))
+                .collect();
+            Ok((x_stress, stress_pred))
+        }
+        StressResponseModel::HddCdd(fit) => {
+            let x_stress = build_hdd_cdd_temp_block(t_stress, fit)?;
+            let k = x_stress.cols();
+            let theta = &fit.ols.coefficients[1..1 + k];
+            let mut s_eff = vec![0.0_f64; x_stress.rows()];
+            x_stress.matvec_fast_into(theta, &mut s_eff)?;
+            let stress_pred: Vec<f64> = base_ctx
+                .base_pred
+                .iter()
+                .zip(s_eff.iter().zip(base_ctx.b_eff.iter()))
+                .map(|(&bp, (&se, &be))| bp + (se - be))
+                .collect();
+            Ok((x_stress, stress_pred))
+        }
+        _ => Err(LoadfcstError::InvalidParameter {
+            name: "model".to_string(),
+            reason: "temperature-only evaluation requires additive temp model".to_string(),
+        }),
+    }
+}
+
+/// Reusable scratch workspace for [`eval_kr_peak_q95_q99`] (zero repeated heap allocations
+/// across scenarios when workers run multiple CMIP6 projections).
+struct KrWorkspace {
+    lb_buf: Vec<f64>,
+    ub_buf: Vec<f64>,
+    active_indices: Vec<usize>,
+    packed_x: Vec<f64>,
+    packed_p: Vec<f64>,
+    b0: Vec<f64>,
+    b1: Vec<f64>,
+    b2: Vec<f64>,
+    b3: Vec<f64>,
+}
+
+impl KrWorkspace {
+    fn new(max_rows: usize, k: usize) -> Self {
+        Self {
+            lb_buf: Vec::with_capacity(max_rows),
+            ub_buf: Vec::with_capacity(max_rows),
+            active_indices: Vec::with_capacity(max_rows / 4 + 16),
+            packed_x: Vec::with_capacity((max_rows / 4 + 16) * k),
+            packed_p: Vec::with_capacity(max_rows / 4 + 16),
+            b0: Vec::with_capacity(max_rows),
+            b1: Vec::with_capacity(max_rows),
+            b2: Vec::with_capacity(max_rows),
+            b3: Vec::with_capacity(max_rows),
+        }
+    }
+}
+
+/// Exact bit-identical Krinsky-Robb `(peak, q95, q99)` across all `n_draws` parameter draws:
+/// computes per-column `[db_lo, db_hi]` box bounds across all draws, safely prunes rows
+/// mathematically guaranteed below `q95` (with conservative floating-point guard), packs the
+/// surviving top-tail candidate rows into L2-resident memory, and evaluates 4 draws per pass.
+#[allow(clippy::too_many_arguments)]
+fn eval_kr_peak_q95_q99(
+    x_mat: &Matrix,
+    pred: &[f64],
+    db_flat: &[f64],
+    db_lo: &[f64],
+    db_hi: &[f64],
+    n_draws: usize,
+    k: usize,
+    ws: &mut KrWorkspace,
+    peak_out: &mut [f64],
+    q95_out: &mut [f64],
+    q99_out: &mut [f64],
+) {
+    let n_rows = pred.len();
+    if n_rows == 0 || n_draws == 0 {
+        return;
+    }
+    if n_rows == 1 {
+        let xs = &x_mat.as_slice()[..k];
+        for d in 0..n_draws {
+            let v = pred[0] + fast_dot_4x(xs, &db_flat[d * k..(d + 1) * k]);
+            peak_out[d] = v;
+            q95_out[d] = v;
+            q99_out[d] = v;
+        }
+        return;
+    }
+
+    let pos95 = 0.95 * ((n_rows - 1) as f64);
+    let lo95 = (pos95.floor() as usize).min(n_rows - 1);
+    let hi95 = (pos95.ceil() as usize).min(n_rows - 1);
+    let frac95 = pos95 - (lo95 as f64);
+
+    let pos99 = 0.99 * ((n_rows - 1) as f64);
+    let lo99 = (pos99.floor() as usize).min(n_rows - 1);
+    let hi99 = (pos99.ceil() as usize).min(n_rows - 1);
+    let frac99 = pos99 - (lo99 as f64);
+
+    let x_data = x_mat.as_slice();
+    ws.lb_buf.clear();
+    ws.ub_buf.clear();
+    ws.lb_buf.resize(n_rows, 0.0);
+    ws.ub_buf.resize(n_rows, 0.0);
+    for r in 0..n_rows {
+        let row = &x_data[r * k..(r + 1) * k];
+        let mut lo_dot = 0.0_f64;
+        let mut hi_dot = 0.0_f64;
+        let mut mag = pred[r].abs() + 1.0;
+        for j in 0..k {
+            let xj = row[j];
+            let a = xj * db_lo[j];
+            let b = xj * db_hi[j];
+            if a <= b {
+                lo_dot += a;
+                hi_dot += b;
+            } else {
+                lo_dot += b;
+                hi_dot += a;
+            }
+            mag += a.abs() + b.abs();
+        }
+        let guard = 1e-11 * mag;
+        ws.lb_buf[r] = pred[r] + lo_dot - guard;
+        ws.ub_buf[r] = pred[r] + hi_dot + guard;
+    }
+
+    let (_, lb_cut_ref, _) = ws.lb_buf.select_nth_unstable_by(lo95, fast_finite_cmp);
+    let lb_cut = *lb_cut_ref;
+    ws.active_indices.clear();
+    let mut n_below = 0_usize;
+    for (r, &ub_r) in ws.ub_buf.iter().enumerate() {
+        if ub_r >= lb_cut {
+            ws.active_indices.push(r);
+        } else {
+            n_below += 1;
+        }
+    }
+
+    let use_packed = n_below <= lo95 && ws.active_indices.len() * 4 < n_rows * 3;
+    let (eff_n, off) = if use_packed {
+        let m = ws.active_indices.len();
+        ws.packed_x.clear();
+        ws.packed_x.resize(m * k, 0.0);
+        ws.packed_p.clear();
+        ws.packed_p.reserve(m);
+        for (dst_i, &src_i) in ws.active_indices.iter().enumerate() {
+            ws.packed_x[dst_i * k..(dst_i + 1) * k]
+                .copy_from_slice(&x_data[src_i * k..(src_i + 1) * k]);
+            ws.packed_p.push(pred[src_i]);
+        }
+        (m, n_below)
+    } else {
+        (n_rows, 0_usize)
+    };
+
+    let xs = if use_packed {
+        ws.packed_x.as_slice()
+    } else {
+        x_data
+    };
+    let ps = if use_packed {
+        ws.packed_p.as_slice()
+    } else {
+        pred
+    };
+    let r_lo95 = lo95 - off;
+    let r_hi95 = hi95 - off;
+    let r_lo99 = lo99 - off;
+    let r_hi99 = hi99 - off;
+
+    ws.b0.resize(eff_n, 0.0);
+    ws.b1.resize(eff_n, 0.0);
+    ws.b2.resize(eff_n, 0.0);
+    ws.b3.resize(eff_n, 0.0);
+    let b0 = &mut ws.b0[..eff_n];
+    let b1 = &mut ws.b1[..eff_n];
+    let b2 = &mut ws.b2[..eff_n];
+    let b3 = &mut ws.b3[..eff_n];
+
+    let extract = |buf: &mut [f64]| -> (f64, f64, f64) {
+        let (_, v_lo95_ref, right95) = buf.select_nth_unstable_by(r_lo95, fast_finite_cmp);
+        let val_lo95 = *v_lo95_ref;
+        let val_hi95 = if r_hi95 == r_lo95 {
+            val_lo95
+        } else {
+            right95.iter().copied().fold(f64::INFINITY, f64::min)
+        };
+        let q95 = val_lo95 + frac95 * (val_hi95 - val_lo95);
+        let (q99, peak) = if r_lo99 <= r_lo95 {
+            let val_hi99 = if r_hi99 == r_lo99 {
+                val_lo95
+            } else {
+                right95.iter().copied().fold(f64::INFINITY, f64::min)
+            };
+            let p = right95.iter().copied().fold(val_lo95, f64::max);
+            (val_lo95 + frac99 * (val_hi99 - val_lo95), p)
+        } else {
+            let rel_lo99 = r_lo99 - r_lo95 - 1;
+            let (_, v_lo99_ref, right99) =
+                right95.select_nth_unstable_by(rel_lo99, fast_finite_cmp);
+            let val_lo99 = *v_lo99_ref;
+            let val_hi99 = if r_hi99 == r_lo99 {
+                val_lo99
+            } else {
+                right99.iter().copied().fold(f64::INFINITY, f64::min)
+            };
+            let p = right99.iter().copied().fold(val_lo99, f64::max);
+            (val_lo99 + frac99 * (val_hi99 - val_lo99), p)
+        };
+        (peak, q95, q99)
+    };
+
+    let mut d = 0_usize;
+    while d + 4 <= n_draws {
+        let d0 = &db_flat[d * k..(d + 1) * k];
+        let d1 = &db_flat[(d + 1) * k..(d + 2) * k];
+        let d2 = &db_flat[(d + 2) * k..(d + 3) * k];
+        let d3 = &db_flat[(d + 3) * k..(d + 4) * k];
+        for r in 0..eff_n {
+            let row = &xs[r * k..(r + 1) * k];
+            let pr = ps[r];
+            let mut s0 = pr;
+            let mut s1 = pr;
+            let mut s2 = pr;
+            let mut s3 = pr;
+            for j in 0..k {
+                let xj = row[j];
+                s0 += xj * d0[j];
+                s1 += xj * d1[j];
+                s2 += xj * d2[j];
+                s3 += xj * d3[j];
+            }
+            b0[r] = s0;
+            b1[r] = s1;
+            b2[r] = s2;
+            b3[r] = s3;
+        }
+        let (p0, q950, q990) = extract(b0);
+        let (p1, q951, q991) = extract(b1);
+        let (p2, q952, q992) = extract(b2);
+        let (p3, q953, q993) = extract(b3);
+        peak_out[d] = p0;
+        q95_out[d] = q950;
+        q99_out[d] = q990;
+        peak_out[d + 1] = p1;
+        q95_out[d + 1] = q951;
+        q99_out[d + 1] = q991;
+        peak_out[d + 2] = p2;
+        q95_out[d + 2] = q952;
+        q99_out[d + 2] = q992;
+        peak_out[d + 3] = p3;
+        q95_out[d + 3] = q953;
+        q99_out[d + 3] = q993;
+        d += 4;
+    }
+    while d < n_draws {
+        let db = &db_flat[d * k..(d + 1) * k];
+        for r in 0..eff_n {
+            b0[r] = ps[r] + fast_dot_4x(&xs[r * k..(r + 1) * k], db);
+        }
+        let (pk, q95, q99) = extract(b0);
+        peak_out[d] = pk;
+        q95_out[d] = q95;
+        q99_out[d] = q99;
+        d += 1;
     }
 }
 
@@ -1037,21 +1460,14 @@ pub fn run_climate_stress_test(
     let alpha = 1.0 - config.confidence_level;
     let z_crit = normal_inv_cdf(1.0 - 0.5 * alpha)?;
 
-    // Build stressed series for every scenario first.
-    let mut stressed_all = Vec::with_capacity(config.scenarios.len());
-    for scen in &config.scenarios {
-        stressed_all.push(apply_warming_transform(baseline, &scen.transform)?);
-    }
-
     // Evaluate baseline design & metrics ONCE and reuse across every scenario.
     let base_ctx = prepare_baseline_context(baseline, model)?;
     let n_eff = base_ctx.base_pred.len();
     let baseline_energy_mwh = neumaier_sum(&base_ctx.base_pred);
-    let baseline_peak_mw = base_ctx
-        .base_pred
-        .iter()
-        .copied()
-        .fold(f64::NEG_INFINITY, f64::max);
+    let mut base_sort_buf = base_ctx.base_pred.clone();
+    let (baseline_peak_mw, baseline_q95_mw, baseline_q99_mw) =
+        peak_and_q95_q99_in_place(&mut base_sort_buf);
+    drop(base_sort_buf);
     let capacity_threshold_mw = match config.capacity_threshold_mw {
         Some(cap) => {
             if !cap.is_finite() {
@@ -1061,13 +1477,39 @@ pub fn run_climate_stress_test(
             }
             cap
         }
-        None => empirical_quantile_type7(&base_ctx.base_pred, 0.99)?,
+        None => baseline_q99_mw,
     };
     let baseline_exceedance_hours = base_ctx
         .base_pred
         .iter()
         .filter(|&&v| v > capacity_threshold_mw)
         .count();
+
+    let is_temp_only_model = matches!(
+        model,
+        StressResponseModel::PenalizedSpline(_)
+            | StressResponseModel::TemperatureBins(_)
+            | StressResponseModel::HddCdd(_)
+    );
+    let need_full_records = !is_temp_only_model
+        || matches!(
+            config.uncertainty,
+            UncertaintyMethod::CircularBlockBootstrap { .. }
+        );
+
+    let mut stressed_temps_all: Vec<Vec<f64>> = Vec::new();
+    let mut stressed_all: Vec<Vec<HourlyLoadRecord>> = Vec::new();
+    if need_full_records {
+        stressed_all.reserve(config.scenarios.len());
+        for scen in &config.scenarios {
+            stressed_all.push(apply_warming_transform(baseline, &scen.transform)?);
+        }
+    } else {
+        stressed_temps_all.reserve(config.scenarios.len());
+        for scen in &config.scenarios {
+            stressed_temps_all.push(validate_and_apply_warming_temps(baseline, &scen.transform)?);
+        }
+    }
 
     // Precompute bootstrap distributions if CircularBlockBootstrap is selected.
     let bootstrap_samples: Option<Vec<Vec<ScalarImpactPoints>>> = match config.uncertainty {
@@ -1159,6 +1601,8 @@ pub fn run_climate_stress_test(
     // per-scenario baseline O(n * n_draws) work and reduces cross-scenario Monte Carlo noise).
     struct PrecomputedKrBase {
         db_flat: Vec<f64>,
+        db_lo: Vec<f64>,
+        db_hi: Vec<f64>,
         k: usize,
         base_peak: Vec<f64>,
         base_q95: Vec<f64>,
@@ -1171,13 +1615,12 @@ pub fn run_climate_stress_test(
                 let (l_factor, _) = symmetric_psd_sqrt_factor(vc, 1e-12)?;
                 let r_pos = l_factor.rows();
                 let k = base_ctx.x_base.cols();
-                let n_rows = base_ctx.x_base.rows();
                 let l_data = l_factor.as_slice();
-                let xb_data = base_ctx.x_base.as_slice();
-                let base_pred_slice = &base_ctx.base_pred;
 
                 let mut rng = Xoshiro256PlusPlus::seed_from_u64(config.seed).split_stream(101);
                 let mut db_flat = vec![0.0_f64; n_draws * k];
+                let mut db_lo = vec![f64::INFINITY; k];
+                let mut db_hi = vec![f64::NEG_INFINITY; k];
                 let mut z = vec![0.0_f64; r_pos];
                 for draw_i in 0..n_draws {
                     for zi in &mut z {
@@ -1187,26 +1630,33 @@ pub fn run_climate_stress_test(
                     for ri in 0..r_pos {
                         fast_axpy_4x(db, z[ri], &l_data[ri * k..(ri + 1) * k]);
                     }
+                    for j in 0..k {
+                        db_lo[j] = db_lo[j].min(db[j]);
+                        db_hi[j] = db_hi[j].max(db[j]);
+                    }
                 }
 
                 let mut base_peak = vec![0.0_f64; n_draws];
                 let mut base_q95 = vec![0.0_f64; n_draws];
                 let mut base_q99 = vec![0.0_f64; n_draws];
-                let mut base_b = vec![0.0_f64; n_rows];
-                for draw_i in 0..n_draws {
-                    let db = &db_flat[draw_i * k..(draw_i + 1) * k];
-                    for i in 0..n_rows {
-                        let row_off = i * k;
-                        base_b[i] =
-                            base_pred_slice[i] + fast_dot_4x(&xb_data[row_off..row_off + k], db);
-                    }
-                    let (bp, b95, b99) = peak_and_q95_q99_in_place(&mut base_b);
-                    base_peak[draw_i] = bp;
-                    base_q95[draw_i] = b95;
-                    base_q99[draw_i] = b99;
-                }
+                let mut base_ws = KrWorkspace::new(base_ctx.base_pred.len(), k);
+                eval_kr_peak_q95_q99(
+                    &base_ctx.x_base,
+                    &base_ctx.base_pred,
+                    &db_flat,
+                    &db_lo,
+                    &db_hi,
+                    n_draws,
+                    k,
+                    &mut base_ws,
+                    &mut base_peak,
+                    &mut base_q95,
+                    &mut base_q99,
+                );
                 Some(PrecomputedKrBase {
                     db_flat,
+                    db_lo,
+                    db_hi,
                     k,
                     base_peak,
                     base_q95,
@@ -1219,20 +1669,63 @@ pub fn run_climate_stress_test(
         _ => None,
     };
 
-    let eval_scenario = |s_idx: usize| -> Result<ScenarioImpact> {
+    let eval_scenario = |s_idx: usize, kr_ws: &mut Option<KrWorkspace>| -> Result<ScenarioImpact> {
         let scen = &config.scenarios[s_idx];
-        let stressed = &stressed_all[s_idx];
+        let (realized_mean_delta_c, realized_max_delta_c, x_stress, stress_pred) =
+            if need_full_records {
+                let stressed = &stressed_all[s_idx];
+                let mut sum_dt = 0.0_f64;
+                let mut comp_dt = 0.0_f64;
+                let mut max_dt = f64::NEG_INFINITY;
+                for (st, ba) in stressed.iter().zip(baseline.iter()) {
+                    let dt = st.temp_c - ba.temp_c;
+                    crate::linalg::neumaier_add_step(&mut sum_dt, &mut comp_dt, dt);
+                    max_dt = max_dt.max(dt);
+                }
+                let (xs, sp) = evaluate_stressed_only(&base_ctx, stressed, model)?;
+                ((sum_dt + comp_dt) / (stressed.len() as f64), max_dt, xs, sp)
+            } else {
+                let t_stress = &stressed_temps_all[s_idx];
+                let mut sum_dt = 0.0_f64;
+                let mut comp_dt = 0.0_f64;
+                let mut max_dt = f64::NEG_INFINITY;
+                for (&st, ba) in t_stress.iter().zip(baseline.iter()) {
+                    let dt = st - ba.temp_c;
+                    crate::linalg::neumaier_add_step(&mut sum_dt, &mut comp_dt, dt);
+                    max_dt = max_dt.max(dt);
+                }
+                let (xs, sp) = evaluate_stressed_temps(&base_ctx, t_stress, model)?;
+                ((sum_dt + comp_dt) / (t_stress.len() as f64), max_dt, xs, sp)
+            };
 
-        let deltas_t: Vec<f64> = stressed
+        let stress_energy = neumaier_sum(&stress_pred);
+        let delta_energy = stress_energy - baseline_energy_mwh;
+        let delta_energy_pct = if baseline_energy_mwh.abs() > F64_EPS {
+            100.0 * delta_energy / baseline_energy_mwh
+        } else {
+            0.0
+        };
+        let mut stress_buf = stress_pred.clone();
+        let (stress_peak, stress_q95, stress_q99) = peak_and_q95_q99_in_place(&mut stress_buf);
+        let delta_peak = stress_peak - baseline_peak_mw;
+        let delta_peak_pct = if baseline_peak_mw.abs() > F64_EPS {
+            100.0 * delta_peak / baseline_peak_mw
+        } else {
+            0.0
+        };
+        let exceedance_hours = stress_pred
             .iter()
-            .zip(baseline.iter())
-            .map(|(st, ba)| st.temp_c - ba.temp_c)
-            .collect();
-        let realized_mean_delta_c = neumaier_sum(&deltas_t) / (deltas_t.len() as f64);
-        let realized_max_delta_c = deltas_t.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-
-        let (x_stress, stress_pred) = evaluate_stressed_only(&base_ctx, stressed, model)?;
-        let pt = compute_scalar_impacts(&base_ctx.base_pred, &stress_pred, capacity_threshold_mw)?;
+            .filter(|&&v| v > capacity_threshold_mw)
+            .count();
+        let pt = ScalarImpactPoints {
+            delta_energy,
+            delta_energy_pct,
+            delta_peak,
+            delta_peak_pct,
+            delta_q95: stress_q95 - baseline_q95_mw,
+            delta_q99: stress_q99 - baseline_q99_mw,
+            exceedance_hours,
+        };
 
         let (
             delta_energy_mwh,
@@ -1274,24 +1767,31 @@ pub fn run_climate_stress_test(
                         0.0
                     };
 
-                    // Krinsky-Robb parametric draws reusing precomputed CRN baseline draws
-                    // with full workspace reuse & O(n) selection.
+                    // Exact active-row-pruned 4-draw-tiled Krinsky-Robb simulation.
+                    let mut s_peak_all = vec![0.0_f64; n_draws];
+                    let mut s_q95_all = vec![0.0_f64; n_draws];
+                    let mut s_q99_all = vec![0.0_f64; n_draws];
+                    let ws_ref = kr_ws.get_or_insert_with(|| KrWorkspace::new(n_eff, k));
+                    eval_kr_peak_q95_q99(
+                        &x_stress,
+                        &stress_pred,
+                        &kr.db_flat,
+                        &kr.db_lo,
+                        &kr.db_hi,
+                        n_draws,
+                        k,
+                        ws_ref,
+                        &mut s_peak_all,
+                        &mut s_q95_all,
+                        &mut s_q99_all,
+                    );
                     let mut peak_draws = Vec::with_capacity(n_draws);
                     let mut peak_pct_draws = Vec::with_capacity(n_draws);
                     let mut q95_draws = Vec::with_capacity(n_draws);
                     let mut q99_draws = Vec::with_capacity(n_draws);
-                    let mut stress_b = vec![0.0_f64; n_rows];
-
                     for draw_i in 0..n_draws {
-                        let db = &kr.db_flat[draw_i * k..(draw_i + 1) * k];
-                        for i in 0..n_rows {
-                            let row_off = i * k;
-                            stress_b[i] =
-                                stress_pred[i] + fast_dot_4x(&xs_data[row_off..row_off + k], db);
-                        }
-                        let (s_peak, s_q95, s_q99) = peak_and_q95_q99_in_place(&mut stress_b);
                         let b_peak = kr.base_peak[draw_i];
-                        let dp = s_peak - b_peak;
+                        let dp = s_peak_all[draw_i] - b_peak;
                         let dp_pct = if b_peak.abs() > F64_EPS {
                             100.0 * dp / b_peak
                         } else {
@@ -1299,8 +1799,8 @@ pub fn run_climate_stress_test(
                         };
                         peak_draws.push(dp);
                         peak_pct_draws.push(dp_pct);
-                        q95_draws.push(s_q95 - kr.base_q95[draw_i]);
-                        q99_draws.push(s_q99 - kr.base_q99[draw_i]);
+                        q95_draws.push(s_q95_all[draw_i] - kr.base_q95[draw_i]);
+                        q99_draws.push(s_q99_all[draw_i] - kr.base_q99[draw_i]);
                     }
 
                     (
@@ -1373,42 +1873,56 @@ pub fn run_climate_stress_test(
     let workers = resolve_thread_count(config.n_threads).min(n_scen);
     let impacts: Vec<ScenarioImpact> = if workers <= 1 {
         let mut out = Vec::with_capacity(n_scen);
+        let mut local_ws: Option<KrWorkspace> = None;
         for s_idx in 0..n_scen {
-            out.push(eval_scenario(s_idx)?);
+            out.push(eval_scenario(s_idx, &mut local_ws)?);
         }
         out
     } else {
-        let ids: Vec<usize> = (0..n_scen).collect();
-        let chunk = ids.len().div_ceil(workers);
-        let chunks: Vec<Result<Vec<ScenarioImpact>>> = std::thread::scope(|s| {
+        // Dynamic AtomicUsize scheduling keeps all workers busy (static chunks(2) left 6 idle on 16t).
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let mut slots: Vec<std::sync::Mutex<Option<Result<ScenarioImpact>>>> =
+            (0..n_scen).map(|_| std::sync::Mutex::new(None)).collect();
+        std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(workers);
-            for slice in ids.chunks(chunk) {
+            for _ in 0..workers {
                 let eval_ref = &eval_scenario;
+                let next_ref = &next_idx;
+                let slots_ref = &slots;
                 handles.push(s.spawn(move || {
-                    let mut local = Vec::with_capacity(slice.len());
-                    for &s_idx in slice {
-                        local.push(eval_ref(s_idx)?);
+                    let mut local_ws: Option<KrWorkspace> = None;
+                    loop {
+                        let s_idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if s_idx >= n_scen {
+                            break;
+                        }
+                        let res = eval_ref(s_idx, &mut local_ws);
+                        if let Ok(mut guard) = slots_ref[s_idx].lock() {
+                            *guard = Some(res);
+                        }
                     }
-                    Ok(local)
                 }));
             }
-            let mut out = Vec::with_capacity(handles.len());
             for h in handles {
-                match h.join() {
-                    Ok(res) => out.push(res),
-                    Err(_) => out.push(Err(LoadfcstError::InvalidParameter {
+                let _ = h.join();
+            }
+        });
+        let mut out = Vec::with_capacity(n_scen);
+        for (idx, slot) in slots.iter_mut().enumerate() {
+            let maybe = slot.get_mut().map(Option::take).unwrap_or(None);
+            match maybe {
+                Some(res) => out.push(res?),
+                None => {
+                    return Err(LoadfcstError::InvalidParameter {
                         name: "n_threads".to_string(),
-                        reason: "worker thread panicked in run_climate_stress_test".to_string(),
-                    })),
+                        reason: format!(
+                            "worker thread panicked in run_climate_stress_test at scenario {idx}"
+                        ),
+                    });
                 }
             }
-            out
-        });
-        let mut flat = Vec::with_capacity(n_scen);
-        for res in chunks {
-            flat.extend(res?);
         }
-        flat
+        out
     };
 
     Ok(ClimateStressReport {

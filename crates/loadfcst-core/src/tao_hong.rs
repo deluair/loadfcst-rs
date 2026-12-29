@@ -3,13 +3,14 @@
 
 use crate::calendar::compute_recency_features;
 use crate::cov::{
-    analytic_ols_cov, compute_regression_diagnostics, newey_west_hac, CovarianceEstimate,
-    NeweyWestConfig, RegressionDiagnostics,
+    analytic_ols_cov, compute_regression_diagnostics, newey_west_hac, newey_west_hac_sparse,
+    CovarianceEstimate, NeweyWestConfig, RegressionDiagnostics,
 };
 use crate::error::{LoadfcstError, Result};
 use crate::io::HourlyLoadRecord;
 use crate::linalg::{
-    resolve_thread_count, solve_ols_qr_with_threads, solve_penalized_ls, Matrix, OlsSolution,
+    resolve_thread_count, solve_ols_qr_with_threads, solve_ols_sparse_cholesky, solve_penalized_ls,
+    Matrix, OlsSolution, SparseCsrRows,
 };
 use crate::metrics::{compute_forecast_metrics, ForecastMetrics};
 
@@ -381,6 +382,216 @@ impl TaoHongModel {
         Ok((x, y, meta))
     }
 
+    /// Builds a compact CSR sparse Tao Hong design matrix (`<= 15` nnz/row for vanilla),
+    /// eliminating the ~100 MB zero-filled dense allocation on 5-year hourly datasets.
+    pub(crate) fn build_design_matrix_sparse(
+        records: &[HourlyLoadRecord],
+        config: &TaoHongConfig,
+    ) -> Result<(SparseCsrRows, Vec<f64>, TaoHongDesignMetadata)> {
+        config.validate()?;
+        let start_index = config.lag_hours.max(24 * config.moving_avg_days);
+        let min_rows = start_index + 1;
+        if records.len() < min_rows {
+            return Err(LoadfcstError::InsufficientObservations {
+                required: min_rows,
+                actual: records.len(),
+            });
+        }
+
+        let mut temps = Vec::with_capacity(records.len());
+        for (i, rec) in records.iter().enumerate() {
+            if !rec.load_mw.is_finite() || !rec.temp_c.is_finite() {
+                return Err(LoadfcstError::NonFiniteValue {
+                    context: format!("TaoHongModel::build_design_matrix record {i}"),
+                });
+            }
+            if !(1..=12).contains(&rec.month) || rec.day_of_week > 6 || rec.hour > 23 {
+                return Err(LoadfcstError::InvalidParameter {
+                    name: "calendar".to_string(),
+                    reason: format!(
+                        "record {i} has invalid calendar (month={}, dow={}, hour={})",
+                        rec.month, rec.day_of_week, rec.hour
+                    ),
+                });
+            }
+            temps.push(rec.temp_c);
+        }
+
+        let recency = compute_recency_features(&temps, config.lag_hours, config.moving_avg_days)?;
+        let n_eff = recency.n_effective;
+        let deg = config.temp_poly_degree;
+
+        let mut feature_names = Vec::with_capacity(config.expected_feature_count());
+        feature_names.push("intercept".to_string());
+        if config.include_trend {
+            feature_names.push("trend".to_string());
+        }
+        for m in 2..=12 {
+            feature_names.push(format!("month_{m}"));
+        }
+        for d in 1..=6 {
+            feature_names.push(format!("dow_{d}"));
+        }
+        for h in 1..=23 {
+            feature_names.push(format!("hour_{h}"));
+        }
+        for d in 1..=6 {
+            for h in 1..=23 {
+                feature_names.push(format!("dow_{d}_x_hour_{h}"));
+            }
+        }
+        push_temp_block_names(
+            &mut feature_names,
+            "temp",
+            deg,
+            RecencyInteractionScope::FullHourMonth,
+        );
+        if config.holiday_treatment == HolidayTreatment::AdditiveHourInteraction {
+            feature_names.push("holiday".to_string());
+            for h in 1..=23 {
+                feature_names.push(format!("holiday_x_hour_{h}"));
+            }
+        }
+        for lag_h in 1..=config.lag_hours {
+            push_temp_block_names(
+                &mut feature_names,
+                &format!("temp_lag_h{lag_h}"),
+                deg,
+                config.recency_scope,
+            );
+        }
+        for lag_d in 1..=config.moving_avg_days {
+            push_temp_block_names(
+                &mut feature_names,
+                &format!("temp_ma24_d{lag_d}"),
+                deg,
+                config.recency_scope,
+            );
+        }
+
+        let p = feature_names.len();
+        let est_nnz_per_row = 6
+            + 3 * deg
+            + usize::from(config.holiday_treatment == HolidayTreatment::AdditiveHourInteraction)
+                * 2
+            + (config.lag_hours + config.moving_avg_days) * (3 * deg);
+        let est_nnz = n_eff.saturating_mul(est_nnz_per_row);
+        let mut row_ptr = Vec::with_capacity(n_eff + 1);
+        let mut col_ind = Vec::with_capacity(est_nnz);
+        let mut values = Vec::with_capacity(est_nnz);
+        let mut y = Vec::with_capacity(n_eff);
+        row_ptr.push(0);
+
+        for row_idx in 0..n_eff {
+            let rec = &records[start_index + row_idx];
+            y.push(rec.load_mw);
+
+            let month = rec.month as usize;
+            let hour = rec.hour as usize;
+            let dow = match config.holiday_treatment {
+                HolidayTreatment::MapToSunday if rec.is_holiday => 6_usize,
+                _ => rec.day_of_week as usize,
+            };
+
+            let mut col = 0_usize;
+            col_ind.push(col);
+            values.push(1.0);
+            col += 1;
+
+            if config.include_trend {
+                let tv = rec.time_index as f64;
+                if tv != 0.0 {
+                    col_ind.push(col);
+                    values.push(tv);
+                }
+                col += 1;
+            }
+            if month >= 2 {
+                col_ind.push(col + (month - 2));
+                values.push(1.0);
+            }
+            col += 11;
+            if dow >= 1 {
+                col_ind.push(col + (dow - 1));
+                values.push(1.0);
+            }
+            col += 6;
+            if hour >= 1 {
+                col_ind.push(col + (hour - 1));
+                values.push(1.0);
+            }
+            col += 23;
+            if dow >= 1 && hour >= 1 {
+                col_ind.push(col + (dow - 1) * 23 + (hour - 1));
+                values.push(1.0);
+            }
+            col += 6 * 23;
+
+            col = write_temp_block_sparse(
+                &mut col_ind,
+                &mut values,
+                col,
+                rec.temp_c,
+                deg,
+                month,
+                hour,
+                RecencyInteractionScope::FullHourMonth,
+            );
+            if config.holiday_treatment == HolidayTreatment::AdditiveHourInteraction {
+                if rec.is_holiday {
+                    col_ind.push(col);
+                    values.push(1.0);
+                    if hour >= 1 {
+                        col_ind.push(col + hour);
+                        values.push(1.0);
+                    }
+                }
+                col += 24;
+            }
+            for lag_col in &recency.lag_hourly {
+                col = write_temp_block_sparse(
+                    &mut col_ind,
+                    &mut values,
+                    col,
+                    lag_col[row_idx],
+                    deg,
+                    month,
+                    hour,
+                    config.recency_scope,
+                );
+            }
+            for ma_col in &recency.lag_daily_ma {
+                col = write_temp_block_sparse(
+                    &mut col_ind,
+                    &mut values,
+                    col,
+                    ma_col[row_idx],
+                    deg,
+                    month,
+                    hour,
+                    config.recency_scope,
+                );
+            }
+            let _ = col;
+            row_ptr.push(values.len());
+        }
+
+        let csr = SparseCsrRows {
+            rows: n_eff,
+            cols: p,
+            row_ptr,
+            col_ind,
+            values,
+        };
+        let meta = TaoHongDesignMetadata {
+            start_index,
+            n_obs: n_eff,
+            n_features: p,
+            feature_names,
+        };
+        Ok((csr, y, meta))
+    }
+
     /// Fits the Tao Hong vanilla or recency-effect hourly load model using `n_threads` CPU threads
     /// (`0` = auto-detect via `std::thread::available_parallelism`).
     pub fn fit_with_threads(
@@ -397,6 +608,71 @@ impl TaoHongModel {
         }
 
         let workers = resolve_thread_count(n_threads);
+        if config.ridge_lambda == 0.0 && records.len() >= 1024 {
+            let (x_csr, y, design) = Self::build_design_matrix_sparse(records, config)?;
+            if let Some(ols) = solve_ols_sparse_cholesky(&x_csr, &y, workers)? {
+                let in_sample_metrics = compute_forecast_metrics(&y, &ols.fitted)?;
+                let analytic_cov = analytic_ols_cov(&ols)?;
+                let diagnostics = compute_regression_diagnostics(&ols)?;
+                let hac_cov = if let Some(hac_cfg) = &config.hac_config {
+                    let mut eff_hac = *hac_cfg;
+                    if eff_hac.n_threads == 0 || (n_threads != 1 && eff_hac.n_threads == 1) {
+                        eff_hac.n_threads = workers;
+                    }
+                    Some(newey_west_hac_sparse(
+                        &x_csr,
+                        &ols.residuals,
+                        &ols.coefficients,
+                        &ols.xtx_inv,
+                        ols.rank as f64,
+                        &eff_hac,
+                    )?)
+                } else {
+                    None
+                };
+                return Ok(TaoHongFit {
+                    config: config.clone(),
+                    design,
+                    ols,
+                    in_sample_metrics,
+                    analytic_cov,
+                    hac_cov,
+                    diagnostics,
+                });
+            }
+            // Fallback to exact column-pivoted QR on rank-deficient or ill-conditioned designs.
+            let x = x_csr.to_dense_matrix()?;
+            let ols = solve_ols_qr_with_threads(&x, &y, workers)?;
+            let in_sample_metrics = compute_forecast_metrics(&y, &ols.fitted)?;
+            let analytic_cov = analytic_ols_cov(&ols)?;
+            let diagnostics = compute_regression_diagnostics(&ols)?;
+            let hac_cov = if let Some(hac_cfg) = &config.hac_config {
+                let mut eff_hac = *hac_cfg;
+                if eff_hac.n_threads == 0 || (n_threads != 1 && eff_hac.n_threads == 1) {
+                    eff_hac.n_threads = workers;
+                }
+                Some(newey_west_hac(
+                    &x,
+                    &ols.residuals,
+                    &ols.coefficients,
+                    &ols.xtx_inv,
+                    ols.rank as f64,
+                    &eff_hac,
+                )?)
+            } else {
+                None
+            };
+            return Ok(TaoHongFit {
+                config: config.clone(),
+                design,
+                ols,
+                in_sample_metrics,
+                analytic_cov,
+                hac_cov,
+                diagnostics,
+            });
+        }
+
         let (x, y, design) = Self::build_design_matrix(records, config)?;
         let ols = if config.ridge_lambda > 0.0 {
             let p = x.cols();
@@ -662,6 +938,64 @@ fn write_temp_block(
             let h_off = hour - 1;
             for (k_idx, &tk) in powers.iter().take(deg).enumerate() {
                 row[col + k_idx * 23 + h_off] = tk;
+            }
+        }
+        col += deg * 23;
+    }
+
+    col
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_temp_block_sparse(
+    col_ind: &mut Vec<usize>,
+    values: &mut Vec<f64>,
+    mut col: usize,
+    temp_c: f64,
+    deg: usize,
+    month: usize,
+    hour: usize,
+    scope: RecencyInteractionScope,
+) -> usize {
+    let mut powers = [0.0_f64; 5];
+    let mut acc = 1.0_f64;
+    for pwr in powers.iter_mut().take(deg) {
+        acc *= temp_c;
+        *pwr = acc;
+    }
+
+    for &tk in powers.iter().take(deg) {
+        if tk != 0.0 {
+            col_ind.push(col);
+            values.push(tk);
+        }
+        col += 1;
+    }
+
+    if scope == RecencyInteractionScope::FullHourMonth {
+        if month >= 2 {
+            let m_off = month - 2;
+            for (k_idx, &tk) in powers.iter().take(deg).enumerate() {
+                if tk != 0.0 {
+                    col_ind.push(col + k_idx * 11 + m_off);
+                    values.push(tk);
+                }
+            }
+        }
+        col += deg * 11;
+    }
+
+    if matches!(
+        scope,
+        RecencyInteractionScope::FullHourMonth | RecencyInteractionScope::HourOnly
+    ) {
+        if hour >= 1 {
+            let h_off = hour - 1;
+            for (k_idx, &tk) in powers.iter().take(deg).enumerate() {
+                if tk != 0.0 {
+                    col_ind.push(col + k_idx * 23 + h_off);
+                    values.push(tk);
+                }
             }
         }
         col += deg * 23;

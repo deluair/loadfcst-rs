@@ -191,6 +191,64 @@ pub fn compute_forecast_metrics(actual: &[f64], predicted: &[f64]) -> Result<For
     })
 }
 
+/// Flat row-major (`n x M`) variant of [`compute_pinball_summary`] avoiding nested `Vec` allocs.
+pub(crate) fn compute_pinball_summary_flat(
+    actual: &[f64],
+    quantiles: &[f64],
+    flat_preds: &[f64],
+) -> Result<PinballSummary> {
+    let n = actual.len();
+    let m_q = quantiles.len();
+    if n == 0 {
+        return Err(LoadfcstError::InsufficientObservations {
+            required: 1,
+            actual: 0,
+        });
+    }
+    if m_q == 0 {
+        return Err(LoadfcstError::InvalidParameter {
+            name: "quantiles".to_string(),
+            reason: "quantile grid cannot be empty".to_string(),
+        });
+    }
+    if flat_preds.len() != n * m_q {
+        return Err(LoadfcstError::DimensionMismatch {
+            context: "compute_pinball_summary_flat".to_string(),
+            expected: format!("{} elements", n * m_q),
+            actual: format!("{} elements", flat_preds.len()),
+        });
+    }
+    let mut per_quantile_loss = Vec::with_capacity(m_q);
+    let mut empirical_cdf = Vec::with_capacity(m_q);
+    for (m, &q) in quantiles.iter().enumerate() {
+        let mut loss_s = 0.0_f64;
+        let mut loss_c = 0.0_f64;
+        let mut covered = 0_usize;
+        for (t, &y) in actual.iter().enumerate() {
+            let qhat = flat_preds[t * m_q + m];
+            if !y.is_finite() || !qhat.is_finite() {
+                return Err(LoadfcstError::NonFiniteValue {
+                    context: "compute_pinball_summary".to_string(),
+                });
+            }
+            neumaier_add_step(&mut loss_s, &mut loss_c, pinball_loss_scalar(y - qhat, q));
+            if y <= qhat {
+                covered += 1;
+            }
+        }
+        per_quantile_loss.push((loss_s + loss_c) / (n as f64));
+        empirical_cdf.push((covered as f64) / (n as f64));
+    }
+    let mean_pinball_loss = neumaier_sum(&per_quantile_loss) / (m_q as f64);
+    Ok(PinballSummary {
+        quantiles: quantiles.to_vec(),
+        per_quantile_loss,
+        mean_pinball_loss,
+        crps_approx: 2.0 * mean_pinball_loss,
+        empirical_cdf,
+    })
+}
+
 /// Evaluates multi-quantile pinball loss across `quantiles` (`predictions[t][m]` = quantile `m` at `t`).
 pub fn compute_pinball_summary(
     actual: &[f64],

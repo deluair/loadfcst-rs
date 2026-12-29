@@ -8,118 +8,118 @@
       "tolerance": 1e-09,
       "fields_checked": 138,
       "fields_failed": 0,
-      "max_abs_diff": 1.52587890625e-05,
+      "max_abs_diff": 2.288818359375e-05,
       "max_abs_field": "hdd_cdd_quadratic.rss",
-      "max_rel_diff": 5.91268774279219e-10,
+      "max_rel_diff": 3.192514840657355e-10,
       "max_rel_field": "tao_hong_vanilla.std_errors_hac_bartlett_l24",
       "failures": [],
       "n_obs": 8760,
-      "rust_parity_ms": 236.05315299999998,
-      "python_parity_ms": 953.2853059936315
+      "rust_parity_ms": 96.327261,
+      "python_parity_ms": 3722.9610469948966
     },
     "scale_csv": {
       "pass": true,
       "tolerance": 1e-09,
       "fields_checked": 138,
       "fields_failed": 0,
-      "max_abs_diff": 9.512901306152344e-05,
-      "max_abs_field": "cmip6_point_stress.baseline_energy_mwh",
-      "max_rel_diff": 3.9903072699374256e-10,
+      "max_abs_diff": 3.0517578125e-05,
+      "max_abs_field": "penalized_spline_fixed.rss",
+      "max_rel_diff": 1.784533379708925e-10,
       "max_rel_field": "tao_hong_vanilla.std_errors_hac_bartlett_l24",
       "failures": [],
       "n_obs": 43800,
-      "rust_parity_ms": 1251.7832250000001,
-      "python_parity_ms": 10051.836956001353
+      "rust_parity_ms": 308.11235700000003,
+      "python_parity_ms": 15896.33051698911
     },
     "eia_panel": {
       "pass": true,
       "tolerance": 1e-09,
       "fields_checked": 26,
       "fields_failed": 0,
-      "max_abs_diff": 4.9532822288256284e-11,
+      "max_abs_diff": 4.991562718714704e-11,
       "max_abs_field": "qr.0.90.beta",
-      "max_rel_diff": 9.469510652831482e-12,
+      "max_rel_diff": 9.542693946262786e-12,
       "max_rel_field": "qr.0.90.beta",
       "failures": [],
       "n_obs": 250,
-      "rust_parity_ms": 2.071367,
-      "python_parity_ms": 17.191058985190466
+      "rust_parity_ms": 2.258796,
+      "python_parity_ms": 17.49121502507478
     }
   },
   "bench": {
     "parity_csv": {
       "n_obs": 8760,
-      "rust_threads": 16,
-      "runs": 3,
-      "rust_cold_ms": 259.74797900000004,
-      "rust_median_ms": 249.91380999999998,
-      "python_cold_ms": 2127.236077998532,
-      "python_median_ms": 2165.0865920237266,
-      "speedup_x": 8.663333138827849,
-      "python_peak_rss_mb": 895.81640625,
+      "rust_threads": 8,
+      "runs": 5,
+      "rust_cold_ms": 84.97264799999999,
+      "rust_median_ms": 73.181187,
+      "python_cold_ms": 2060.083590011345,
+      "python_median_ms": 2083.358320000116,
+      "speedup_x": 28.468495871761633,
+      "python_peak_rss_mb": 799.29296875,
       "components": {
         "tao_hong_285_hac": {
-          "rust_ms": 171.94303399999998,
-          "python_ms": 429.7800899948925,
-          "speedup_x": 2.4995492983733936
+          "rust_ms": 42.215441999999996,
+          "python_ms": 346.02029898087494,
+          "speedup_x": 8.196533841357743
         },
         "penalized_spline_reml": {
-          "rust_ms": 7.567979,
-          "python_ms": 35.53885698784143,
-          "speedup_x": 4.695950793182886
+          "rust_ms": 2.445906,
+          "python_ms": 27.11686899419874,
+          "speedup_x": 11.08663578821048
         },
         "multi_quantile_19": {
-          "rust_ms": 30.809339,
-          "python_ms": 1284.080510988133,
-          "speedup_x": 41.678288229037726
+          "rust_ms": 19.931721,
+          "python_ms": 1284.4578919757623,
+          "speedup_x": 64.44289943531531
         },
         "cmip6_20_scenarios_kr200": {
-          "rust_ms": 40.582945,
-          "python_ms": 406.6703990101814,
-          "speedup_x": 10.020721734467063
+          "rust_ms": 8.555948,
+          "python_ms": 409.6255330077838,
+          "speedup_x": 47.876112969338266
         },
         "dshw_filter": {
-          "rust_ms": 0.17691,
-          "python_ms": 3.439733001869172,
-          "speedup_x": 19.4434062623321
+          "rust_ms": 0.17200200000000002,
+          "python_ms": 3.423087007831782,
+          "speedup_x": 19.90143723812387
         }
       }
     },
     "scale_csv": {
       "n_obs": 43800,
-      "rust_threads": 16,
-      "runs": 3,
-      "rust_cold_ms": 1713.9242000000002,
-      "rust_median_ms": 1689.8203409999999,
-      "python_cold_ms": 26789.495153003372,
-      "python_median_ms": 26126.662077993387,
-      "speedup_x": 15.461206995846778,
-      "python_peak_rss_mb": 895.81640625,
+      "rust_threads": 8,
+      "runs": 5,
+      "rust_cold_ms": 293.701063,
+      "rust_median_ms": 273.644658,
+      "python_cold_ms": 25345.86567999213,
+      "python_median_ms": 25877.537277003285,
+      "speedup_x": 94.56620664965908,
+      "python_peak_rss_mb": 799.29296875,
       "components": {
         "tao_hong_285_hac": {
-          "rust_ms": 932.652366,
-          "python_ms": 2413.17014201195,
-          "speedup_x": 2.5874272451177696
+          "rust_ms": 68.56648299999999,
+          "python_ms": 1632.2121109988075,
+          "speedup_x": 23.80481015773855
         },
         "penalized_spline_reml": {
-          "rust_ms": 38.606254,
-          "python_ms": 117.78336399584077,
-          "speedup_x": 3.050888179822906
+          "rust_ms": 9.928696,
+          "python_ms": 69.07522300025448,
+          "speedup_x": 6.957129415610517
         },
         "multi_quantile_19": {
-          "rust_ms": 277.422385,
-          "python_ms": 20593.93031397485,
-          "speedup_x": 74.23312402845521
+          "rust_ms": 149.501455,
+          "python_ms": 21470.59267500299,
+          "speedup_x": 143.61460679431508
         },
         "cmip6_20_scenarios_kr200": {
-          "rust_ms": 431.466049,
-          "python_ms": 2496.2545770104043,
-          "speedup_x": 5.785517963223114
+          "rust_ms": 45.901869,
+          "python_ms": 2547.720925998874,
+          "speedup_x": 55.503642476929954
         },
         "dshw_filter": {
-          "rust_ms": 0.858492,
-          "python_ms": 12.01028298237361,
-          "speedup_x": 13.989976589617154
+          "rust_ms": 0.845361,
+          "python_ms": 12.11224400321953,
+          "speedup_x": 14.327895423635026
         }
       }
     }

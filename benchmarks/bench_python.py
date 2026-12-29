@@ -1182,6 +1182,7 @@ def main() -> None:
         f"(cold={results['bench']['scale_csv']['cold_ms']:.1f} ms)"
     )
 
+    results["scale_ms_median"] = float(results["bench"]["scale_csv"]["median_ms"])
     results["peak_rss_mb"] = peak_rss_mb()
 
     args.output.parent.mkdir(parents=True, exist_ok=True)

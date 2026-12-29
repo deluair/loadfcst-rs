@@ -1675,6 +1675,16 @@ fn cmd_bench(args: &[String]) -> Result<()> {
             let med_cm20 = median_f64(&warm.iter().map(|r| r.cmip6_20_ms).collect::<Vec<_>>());
             let med_dshw = median_f64(&warm.iter().map(|r| r.dshw_ms).collect::<Vec<_>>());
             let last = &warm[warm.len() - 1];
+            let threads_1_ms = if threads == 1 {
+                med_total
+            } else {
+                run_hourly_bench_once(&records, 1)?.total_ms
+            };
+            let scaling_x = if med_total > 0.0 {
+                threads_1_ms / med_total
+            } else {
+                1.0
+            };
 
             JsonValue::Object(vec![
                 (
@@ -1697,9 +1707,19 @@ fn cmd_bench(args: &[String]) -> Result<()> {
                 ("cold_ms".to_string(), JsonValue::Number(cold.total_ms)),
                 ("warm_runs_ms".to_string(), json_f64_arr(&warm_totals)),
                 ("median_ms".to_string(), JsonValue::Number(med_total)),
+                ("scale_ms_median".to_string(), JsonValue::Number(med_total)),
                 ("min_ms".to_string(), JsonValue::Number(min_total)),
                 ("max_ms".to_string(), JsonValue::Number(max_total)),
                 ("mean_ms".to_string(), JsonValue::Number(mean_total)),
+                (
+                    "threads_scaling".to_string(),
+                    JsonValue::Object(vec![
+                        ("threads_1_ms".to_string(), JsonValue::Number(threads_1_ms)),
+                        ("threads_n".to_string(), JsonValue::Int(threads as i64)),
+                        ("threads_n_ms".to_string(), JsonValue::Number(med_total)),
+                        ("speedup_x".to_string(), JsonValue::Number(scaling_x)),
+                    ]),
+                ),
                 (
                     "component_median_ms".to_string(),
                     JsonValue::Object(vec![
@@ -1758,7 +1778,7 @@ fn cmd_bench(args: &[String]) -> Result<()> {
             y,
             panel,
         } => {
-            let run_once = || -> Result<(f64, f64, f64, f64)> {
+            let run_once = |n_th: usize| -> Result<(f64, f64, f64, f64)> {
                 let t = Instant::now();
                 let ols = solve_ols_qr(&x, &y)?;
                 let _hac = newey_west_hac(
@@ -1769,7 +1789,7 @@ fn cmd_bench(args: &[String]) -> Result<()> {
                     4.0,
                     &NeweyWestConfig {
                         bandwidth: BandwidthSelection::Fixed(4),
-                        n_threads: threads,
+                        n_threads: n_th,
                         ..NeweyWestConfig::default()
                     },
                 )?;
@@ -1787,7 +1807,7 @@ fn cmd_bench(args: &[String]) -> Result<()> {
                     &y,
                     None,
                     &QuantileConfig {
-                        n_threads: threads,
+                        n_threads: n_th,
                         tol: 1e-10,
                         ..QuantileConfig::default()
                     },
@@ -1800,10 +1820,10 @@ fn cmd_bench(args: &[String]) -> Result<()> {
                     4.0,
                     400,
                     2026,
-                    threads,
+                    n_th,
                 )?;
                 let perm =
-                    permutation_test_freedman_lane_with_threads(&x, &y, 1, 1_000, 2026, threads)?;
+                    permutation_test_freedman_lane_with_threads(&x, &y, 1, 1_000, 2026, n_th)?;
                 Ok((
                     t.elapsed().as_secs_f64() * 1_000.0,
                     ols.r_squared,
@@ -1811,13 +1831,13 @@ fn cmd_bench(args: &[String]) -> Result<()> {
                     perm.p_value,
                 ))
             };
-            let (cold_ms, _, _, _) = run_once()?;
+            let (cold_ms, _, _, _) = run_once(threads)?;
             let mut warm_ms = Vec::with_capacity(runs);
             let mut last_r2 = 0.0;
             let mut last_pl = 0.0;
             let mut last_perm_p = 0.0;
             for _ in 0..runs {
-                let (ms, r2, pl, pp) = run_once()?;
+                let (ms, r2, pl, pp) = run_once(threads)?;
                 warm_ms.push(ms);
                 last_r2 = r2;
                 last_pl = pl;
@@ -1826,6 +1846,12 @@ fn cmd_bench(args: &[String]) -> Result<()> {
             let med_ms = median_f64(&warm_ms);
             let min_ms = warm_ms.iter().copied().fold(f64::INFINITY, f64::min);
             let max_ms = warm_ms.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let threads_1_ms = if threads == 1 { med_ms } else { run_once(1)?.0 };
+            let scaling_x = if med_ms > 0.0 {
+                threads_1_ms / med_ms
+            } else {
+                1.0
+            };
             JsonValue::Object(vec![
                 (
                     "command".to_string(),
@@ -1847,8 +1873,18 @@ fn cmd_bench(args: &[String]) -> Result<()> {
                 ("cold_ms".to_string(), JsonValue::Number(cold_ms)),
                 ("warm_runs_ms".to_string(), json_f64_arr(&warm_ms)),
                 ("median_ms".to_string(), JsonValue::Number(med_ms)),
+                ("scale_ms_median".to_string(), JsonValue::Number(med_ms)),
                 ("min_ms".to_string(), JsonValue::Number(min_ms)),
                 ("max_ms".to_string(), JsonValue::Number(max_ms)),
+                (
+                    "threads_scaling".to_string(),
+                    JsonValue::Object(vec![
+                        ("threads_1_ms".to_string(), JsonValue::Number(threads_1_ms)),
+                        ("threads_n".to_string(), JsonValue::Int(threads as i64)),
+                        ("threads_n_ms".to_string(), JsonValue::Number(med_ms)),
+                        ("speedup_x".to_string(), JsonValue::Number(scaling_x)),
+                    ]),
+                ),
                 (
                     "estimates".to_string(),
                     JsonValue::Object(vec![
@@ -1888,6 +1924,13 @@ fn cmd_bench(args: &[String]) -> Result<()> {
                 last_edf = edf;
                 last_r2 = r2;
             }
+            let med_ms = median_f64(&warm_ms);
+            let threads_1_ms = if threads == 1 { med_ms } else { run_once()?.0 };
+            let scaling_x = if med_ms > 0.0 {
+                threads_1_ms / med_ms
+            } else {
+                1.0
+            };
             JsonValue::Object(vec![
                 (
                     "command".to_string(),
@@ -1904,9 +1947,16 @@ fn cmd_bench(args: &[String]) -> Result<()> {
                 ("load_ms".to_string(), JsonValue::Number(load_ms)),
                 ("cold_ms".to_string(), JsonValue::Number(cold_ms)),
                 ("warm_runs_ms".to_string(), json_f64_arr(&warm_ms)),
+                ("median_ms".to_string(), JsonValue::Number(med_ms)),
+                ("scale_ms_median".to_string(), JsonValue::Number(med_ms)),
                 (
-                    "median_ms".to_string(),
-                    JsonValue::Number(median_f64(&warm_ms)),
+                    "threads_scaling".to_string(),
+                    JsonValue::Object(vec![
+                        ("threads_1_ms".to_string(), JsonValue::Number(threads_1_ms)),
+                        ("threads_n".to_string(), JsonValue::Int(threads as i64)),
+                        ("threads_n_ms".to_string(), JsonValue::Number(med_ms)),
+                        ("speedup_x".to_string(), JsonValue::Number(scaling_x)),
+                    ]),
                 ),
                 (
                     "estimates".to_string(),

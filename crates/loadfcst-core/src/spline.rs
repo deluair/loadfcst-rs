@@ -11,8 +11,8 @@ use crate::cov::{
 use crate::error::{LoadfcstError, Result};
 use crate::linalg::{
     brent_minimize, empirical_quantile_type7, fast_norm_sq_4x, neumaier_add_step, neumaier_sum,
-    qr_pivoted, solve_ols_qr, student_t_inv_cdf, symmetric_psd_sqrt_factor, thin_qr_factor_and_qty,
-    Matrix, OlsSolution, F64_EPS,
+    qr_pivoted, solve_ols_qr, student_t_inv_cdf, symmetric_psd_sqrt_factor,
+    thin_qr_factor_and_qty_with_threads, Matrix, OlsSolution, F64_EPS,
 };
 
 /// Rule for placing interior knots along the temperature domain `[a, b]`.
@@ -154,12 +154,27 @@ impl BSplineBasis {
                         reason: "must have at least 1 interior knot".to_string(),
                     });
                 }
-                let mut sorted = temps.to_vec();
-                sorted.sort_by(f64::total_cmp);
+                let mut work = temps.to_vec();
+                let n_len = work.len();
+                let mut offset = 0_usize;
                 let mut v = Vec::with_capacity(*k_int);
                 for j in 1..=*k_int {
                     let q = (j as f64) / ((*k_int + 1) as f64);
-                    let cand = crate::linalg::empirical_quantile_type7_sorted(&sorted, q);
+                    let pos = q * ((n_len - 1) as f64);
+                    let lo = (pos.floor() as usize).min(n_len - 1);
+                    let hi = (pos.ceil() as usize).min(n_len - 1);
+                    let frac = pos - (lo as f64);
+                    let rel_lo = lo.saturating_sub(offset);
+                    let sub = &mut work[offset..];
+                    let (_, val_lo_ref, right) = sub.select_nth_unstable_by(rel_lo, f64::total_cmp);
+                    let val_lo = *val_lo_ref;
+                    let val_hi = if hi == lo {
+                        val_lo
+                    } else {
+                        right.iter().copied().fold(f64::INFINITY, f64::min)
+                    };
+                    offset += rel_lo;
+                    let cand = val_lo + frac * (val_hi - val_lo);
                     if cand > min_t + 1e-12 && cand < max_t - 1e-12 {
                         let dup = v
                             .last()
@@ -276,10 +291,10 @@ impl BSplineBasis {
         Ok(out)
     }
 
-    /// Evaluates the degree-`k` B-spline basis at in-domain point `x` directly into `row`
-    /// using Piegl & Tiller's local-support algorithm (O(log J + k^2), zero heap allocations).
+    /// Evaluates the degree-`k` local nonzero B-spline basis values at in-domain point `x`
+    /// into `n_vals[..=k]`, returning the starting basis column index `base = span - k`.
     #[inline]
-    fn eval_in_domain_value_into(&self, x: f64, row: &mut [f64]) {
+    fn eval_in_domain_local_basis(&self, x: f64, n_vals: &mut [f64; 6]) -> usize {
         let k = self.degree;
         let j_cnt = self.n_basis;
         let t = &self.knots;
@@ -296,7 +311,6 @@ impl BSplineBasis {
             (k + rel).saturating_sub(1).clamp(k, j_cnt - 1)
         };
 
-        let mut n_vals = [0.0_f64; 6];
         let mut left = [0.0_f64; 6];
         let mut right = [0.0_f64; 6];
         n_vals[0] = 1.0;
@@ -312,8 +326,152 @@ impl BSplineBasis {
             }
             n_vals[j] = saved;
         }
-        let base = span - k;
+        span - k
+    }
+
+    /// Evaluates the degree-`k` B-spline basis at in-domain point `x` directly into `row`
+    /// using Piegl & Tiller's local-support algorithm (O(log J + k^2), zero heap allocations).
+    #[inline]
+    fn eval_in_domain_value_into(&self, x: f64, row: &mut [f64]) {
+        let k = self.degree;
+        let mut n_vals = [0.0_f64; 6];
+        let base = self.eval_in_domain_local_basis(x, &mut n_vals);
         row[base..=(base + k)].copy_from_slice(&n_vals[..=k]);
+    }
+
+    /// Accumulates column sums `c = B(x)^T 1` directly using local support (zero dense allocation).
+    pub(crate) fn eval_col_sums(&self, x: &[f64]) -> Result<Vec<f64>> {
+        let j_cnt = self.n_basis;
+        let k = self.degree;
+        let b_lo = self.eval_in_domain_derivatives(self.lower_bound, 0);
+        let d_lo = self.eval_in_domain_derivatives(self.lower_bound, 1);
+        let b_hi = self.eval_in_domain_derivatives(self.upper_bound, 0);
+        let d_hi = self.eval_in_domain_derivatives(self.upper_bound, 1);
+        let mut sums = vec![0.0_f64; j_cnt];
+        let mut comp = vec![0.0_f64; j_cnt];
+        let mut n_vals = [0.0_f64; 6];
+        for (r, &xv) in x.iter().enumerate() {
+            if !xv.is_finite() {
+                return Err(LoadfcstError::NonFiniteValue {
+                    context: format!("BSplineBasis::eval_col_sums at row {r}"),
+                });
+            }
+            if xv < self.lower_bound {
+                match self.extrapolation {
+                    SplineExtrapolation::LinearBoundary => {
+                        let dx = xv - self.lower_bound;
+                        for j in 0..j_cnt {
+                            neumaier_add_step(&mut sums[j], &mut comp[j], b_lo[j] + d_lo[j] * dx);
+                        }
+                    }
+                    SplineExtrapolation::Clamp => {
+                        for j in 0..j_cnt {
+                            neumaier_add_step(&mut sums[j], &mut comp[j], b_lo[j]);
+                        }
+                    }
+                }
+            } else if xv > self.upper_bound {
+                match self.extrapolation {
+                    SplineExtrapolation::LinearBoundary => {
+                        let dx = xv - self.upper_bound;
+                        for j in 0..j_cnt {
+                            neumaier_add_step(&mut sums[j], &mut comp[j], b_hi[j] + d_hi[j] * dx);
+                        }
+                    }
+                    SplineExtrapolation::Clamp => {
+                        for j in 0..j_cnt {
+                            neumaier_add_step(&mut sums[j], &mut comp[j], b_hi[j]);
+                        }
+                    }
+                }
+            } else {
+                let base = self.eval_in_domain_local_basis(xv, &mut n_vals);
+                for r_off in 0..=k {
+                    neumaier_add_step(
+                        &mut sums[base + r_off],
+                        &mut comp[base + r_off],
+                        n_vals[r_off],
+                    );
+                }
+            }
+        }
+        for j in 0..j_cnt {
+            sums[j] += comp[j];
+        }
+        Ok(sums)
+    }
+
+    /// Evaluates the constrained spline basis `B(x) * Z_c` directly via local support (`k + 1`
+    /// nonzeros per row), eliminating the dense `n x J` intermediate allocation and full matmul.
+    pub(crate) fn eval_constrained_matrix(&self, x: &[f64], zc: &Matrix) -> Result<Matrix> {
+        let n = x.len();
+        let j_cnt = self.n_basis;
+        let jc = zc.cols();
+        let k = self.degree;
+        let z_data = zc.as_slice();
+        let mut out = Matrix::zeros(n, jc)?;
+        let out_data = out.as_mut_slice();
+
+        let b_lo = self.eval_in_domain_derivatives(self.lower_bound, 0);
+        let d_lo = self.eval_in_domain_derivatives(self.lower_bound, 1);
+        let b_hi = self.eval_in_domain_derivatives(self.upper_bound, 0);
+        let d_hi = self.eval_in_domain_derivatives(self.upper_bound, 1);
+        let mut bz_lo = vec![0.0_f64; jc];
+        let mut dz_lo = vec![0.0_f64; jc];
+        let mut bz_hi = vec![0.0_f64; jc];
+        let mut dz_hi = vec![0.0_f64; jc];
+        for j in 0..j_cnt {
+            let z_row = &z_data[j * jc..(j + 1) * jc];
+            for c in 0..jc {
+                bz_lo[c] += b_lo[j] * z_row[c];
+                dz_lo[c] += d_lo[j] * z_row[c];
+                bz_hi[c] += b_hi[j] * z_row[c];
+                dz_hi[c] += d_hi[j] * z_row[c];
+            }
+        }
+
+        let mut n_vals = [0.0_f64; 6];
+        for (r, &xv) in x.iter().enumerate() {
+            if !xv.is_finite() {
+                return Err(LoadfcstError::NonFiniteValue {
+                    context: format!("BSplineBasis::eval_constrained_matrix at row {r}"),
+                });
+            }
+            let row = &mut out_data[r * jc..(r + 1) * jc];
+            if xv < self.lower_bound {
+                match self.extrapolation {
+                    SplineExtrapolation::LinearBoundary => {
+                        let dx = xv - self.lower_bound;
+                        for c in 0..jc {
+                            row[c] = bz_lo[c] + dz_lo[c] * dx;
+                        }
+                    }
+                    SplineExtrapolation::Clamp => row.copy_from_slice(&bz_lo),
+                }
+            } else if xv > self.upper_bound {
+                match self.extrapolation {
+                    SplineExtrapolation::LinearBoundary => {
+                        let dx = xv - self.upper_bound;
+                        for c in 0..jc {
+                            row[c] = bz_hi[c] + dz_hi[c] * dx;
+                        }
+                    }
+                    SplineExtrapolation::Clamp => row.copy_from_slice(&bz_hi),
+                }
+            } else {
+                let base = self.eval_in_domain_local_basis(xv, &mut n_vals);
+                for (r_off, &bv) in n_vals.iter().enumerate().take(k + 1) {
+                    if bv == 0.0 {
+                        continue;
+                    }
+                    let z_row = &z_data[(base + r_off) * jc..(base + r_off + 1) * jc];
+                    for c in 0..jc {
+                        row[c] += bv * z_row[c];
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Evaluates the `deriv_order`-th analytic derivative (`0..=degree`) of all `J` basis functions at `x`.
@@ -963,16 +1121,17 @@ pub fn fit_penalized_spline(
         &config.knots,
         config.extrapolation,
     )?;
-    let raw_b = basis.eval_matrix(temps_c)?;
     let raw_p = basis.penalty_matrix(config.penalty_type)?;
 
     let (constraint_matrix, b_eff, p_b) = match config.identifiability {
-        SplineIdentifiability::Unconstrained => (None, raw_b, raw_p),
+        SplineIdentifiability::Unconstrained => {
+            let raw_b = basis.eval_matrix(temps_c)?;
+            (None, raw_b, raw_p)
+        }
         SplineIdentifiability::SumToZero => {
-            let ones = vec![1.0_f64; n];
-            let c_vec = raw_b.xty(&ones)?;
+            let c_vec = basis.eval_col_sums(temps_c)?;
             let zc = householder_nullspace(&c_vec)?;
-            let b_red = raw_b.matmul(&zc)?;
+            let b_red = basis.eval_constrained_matrix(temps_c, &zc)?;
             let p_red = zc.transpose()?.matmul(&raw_p)?.matmul(&zc)?;
             (Some(zc), b_red, p_red)
         }
@@ -980,7 +1139,7 @@ pub fn fit_penalized_spline(
             let ref_mat = basis.eval_matrix(&[t_ref])?;
             let c_vec = ref_mat.row(0)?.to_vec();
             let zc = householder_nullspace(&c_vec)?;
-            let b_red = raw_b.matmul(&zc)?;
+            let b_red = basis.eval_constrained_matrix(temps_c, &zc)?;
             let p_red = zc.transpose()?.matmul(&raw_p)?.matmul(&zc)?;
             (Some(zc), b_red, p_red)
         }
@@ -1018,7 +1177,8 @@ pub fn fit_penalized_spline(
         zeros_q.hstack(&r_p)?
     };
     let _ = j_c;
-    let (r_x, qty, rss_orth) = thin_qr_factor_and_qty(&x, y)?;
+    let n_threads = config.hac_config.as_ref().map(|h| h.n_threads).unwrap_or(1);
+    let (r_x, qty, rss_orth) = thin_qr_factor_and_qty_with_threads(&x, y, n_threads)?;
     let xtx = r_x.xtx(1)?;
 
     let best_lambda = match config.smoothing {
@@ -1151,10 +1311,9 @@ pub(crate) fn eval_constrained_spline_basis(
     fit: &PenalizedSplineFit,
     temps_c: &[f64],
 ) -> Result<Matrix> {
-    let raw = fit.basis.eval_matrix(temps_c)?;
     match &fit.constraint_matrix {
-        Some(zc) => raw.matmul(zc),
-        None => Ok(raw),
+        Some(zc) => fit.basis.eval_constrained_matrix(temps_c, zc),
+        None => fit.basis.eval_matrix(temps_c),
     }
 }
 
