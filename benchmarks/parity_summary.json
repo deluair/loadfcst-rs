@@ -1,0 +1,127 @@
+{
+  "binary": "/tmp/rust-econ-fleet/target/release/loadfcst",
+  "tolerance": 1e-09,
+  "all_parity_pass": true,
+  "parity": {
+    "parity_csv": {
+      "pass": true,
+      "tolerance": 1e-09,
+      "fields_checked": 138,
+      "fields_failed": 0,
+      "max_abs_diff": 1.52587890625e-05,
+      "max_abs_field": "hdd_cdd_quadratic.rss",
+      "max_rel_diff": 5.91268774279219e-10,
+      "max_rel_field": "tao_hong_vanilla.std_errors_hac_bartlett_l24",
+      "failures": [],
+      "n_obs": 8760,
+      "rust_parity_ms": 236.05315299999998,
+      "python_parity_ms": 953.2853059936315
+    },
+    "scale_csv": {
+      "pass": true,
+      "tolerance": 1e-09,
+      "fields_checked": 138,
+      "fields_failed": 0,
+      "max_abs_diff": 9.512901306152344e-05,
+      "max_abs_field": "cmip6_point_stress.baseline_energy_mwh",
+      "max_rel_diff": 3.9903072699374256e-10,
+      "max_rel_field": "tao_hong_vanilla.std_errors_hac_bartlett_l24",
+      "failures": [],
+      "n_obs": 43800,
+      "rust_parity_ms": 1251.7832250000001,
+      "python_parity_ms": 10051.836956001353
+    },
+    "eia_panel": {
+      "pass": true,
+      "tolerance": 1e-09,
+      "fields_checked": 26,
+      "fields_failed": 0,
+      "max_abs_diff": 4.9532822288256284e-11,
+      "max_abs_field": "qr.0.90.beta",
+      "max_rel_diff": 9.469510652831482e-12,
+      "max_rel_field": "qr.0.90.beta",
+      "failures": [],
+      "n_obs": 250,
+      "rust_parity_ms": 2.071367,
+      "python_parity_ms": 17.191058985190466
+    }
+  },
+  "bench": {
+    "parity_csv": {
+      "n_obs": 8760,
+      "rust_threads": 16,
+      "runs": 3,
+      "rust_cold_ms": 259.74797900000004,
+      "rust_median_ms": 249.91380999999998,
+      "python_cold_ms": 2127.236077998532,
+      "python_median_ms": 2165.0865920237266,
+      "speedup_x": 8.663333138827849,
+      "python_peak_rss_mb": 895.81640625,
+      "components": {
+        "tao_hong_285_hac": {
+          "rust_ms": 171.94303399999998,
+          "python_ms": 429.7800899948925,
+          "speedup_x": 2.4995492983733936
+        },
+        "penalized_spline_reml": {
+          "rust_ms": 7.567979,
+          "python_ms": 35.53885698784143,
+          "speedup_x": 4.695950793182886
+        },
+        "multi_quantile_19": {
+          "rust_ms": 30.809339,
+          "python_ms": 1284.080510988133,
+          "speedup_x": 41.678288229037726
+        },
+        "cmip6_20_scenarios_kr200": {
+          "rust_ms": 40.582945,
+          "python_ms": 406.6703990101814,
+          "speedup_x": 10.020721734467063
+        },
+        "dshw_filter": {
+          "rust_ms": 0.17691,
+          "python_ms": 3.439733001869172,
+          "speedup_x": 19.4434062623321
+        }
+      }
+    },
+    "scale_csv": {
+      "n_obs": 43800,
+      "rust_threads": 16,
+      "runs": 3,
+      "rust_cold_ms": 1713.9242000000002,
+      "rust_median_ms": 1689.8203409999999,
+      "python_cold_ms": 26789.495153003372,
+      "python_median_ms": 26126.662077993387,
+      "speedup_x": 15.461206995846778,
+      "python_peak_rss_mb": 895.81640625,
+      "components": {
+        "tao_hong_285_hac": {
+          "rust_ms": 932.652366,
+          "python_ms": 2413.17014201195,
+          "speedup_x": 2.5874272451177696
+        },
+        "penalized_spline_reml": {
+          "rust_ms": 38.606254,
+          "python_ms": 117.78336399584077,
+          "speedup_x": 3.050888179822906
+        },
+        "multi_quantile_19": {
+          "rust_ms": 277.422385,
+          "python_ms": 20593.93031397485,
+          "speedup_x": 74.23312402845521
+        },
+        "cmip6_20_scenarios_kr200": {
+          "rust_ms": 431.466049,
+          "python_ms": 2496.2545770104043,
+          "speedup_x": 5.785517963223114
+        },
+        "dshw_filter": {
+          "rust_ms": 0.858492,
+          "python_ms": 12.01028298237361,
+          "speedup_x": 13.989976589617154
+        }
+      }
+    }
+  }
+}

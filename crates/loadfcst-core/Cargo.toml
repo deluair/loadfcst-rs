@@ -1,0 +1,9 @@
+[package]
+name = "loadfcst-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Core pure-Rust library for electricity load forecasting and climate-damage temperature-response econometrics"
+
+[dependencies]
